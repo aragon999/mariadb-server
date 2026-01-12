@@ -774,6 +774,131 @@ static const char *fix_for_comment(const char *ident)
 }
 
 
+/**
+  Fix DEFAULT clauses in CREATE TABLE statement to wrap function calls
+  in parentheses.
+
+  MariaDB requires DEFAULT values that are expressions/function calls to be
+  wrapped in parentheses, but SHOW CREATE TABLE may return them without the
+  outer parentheses. This function fixes such cases.
+
+  @param create_table  The CREATE TABLE statement string
+  @return              Fixed CREATE TABLE statement (dynamically allocated)
+*/
+static char *fix_default_clauses(const char *create_table)
+{
+  DYNAMIC_STRING fixed;
+  const char *p = create_table;
+
+  init_dynamic_string_checked(&fixed, "", strlen(create_table) + 512, 512);
+
+  while (*p)
+  {
+    /* Look for DEFAULT keyword */
+    if (strncmp(p, "DEFAULT ", 8) == 0)
+    {
+      /* Check if this is a table-level DEFAULT (like DEFAULT CHARSET) */
+      const char *check = p + 8;
+      while (*check == ' ' || *check == '\t')
+        check++;
+
+      /* Skip table-level DEFAULT keywords */
+      if (strncmp(check, "CHARSET", 7) == 0 ||
+          strncmp(check, "CHARACTER", 9) == 0 ||
+          strncmp(check, "COLLATE", 7) == 0)
+      {
+        /* Just copy as-is */
+        dynstr_append_mem_checked(&fixed, p, 1);
+        p++;
+        continue;
+      }
+
+      /* Copy "DEFAULT " */
+      dynstr_append_mem_checked(&fixed, p, 8);
+      p += 8;
+
+      /* Skip whitespace */
+      while (*p && (*p == ' ' || *p == '\t' || *p == '\n'))
+      {
+        dynstr_append_mem_checked(&fixed, p, 1);
+        p++;
+      }
+
+      /* Check if this is a function call (contains '(' but not already wrapped) */
+      const char *scan = p;
+      int paren_depth = 0;
+      my_bool has_function_call = FALSE;
+      my_bool already_wrapped = FALSE;
+
+      /* Check if already wrapped in parentheses */
+      if (*scan == '(')
+      {
+        already_wrapped = TRUE;
+      }
+
+      /* Scan ahead to detect function call and find end of DEFAULT value */
+      while (*scan && *scan != ',' && *scan != '\n')
+      {
+        /* Check for column keywords that end the DEFAULT clause */
+        if (paren_depth == 0 && !already_wrapped &&
+            (strncmp(scan, " ON UPDATE", 10) == 0 ||
+             strncmp(scan, " NOT NULL", 9) == 0 ||
+             strncmp(scan, " NULL", 5) == 0 ||
+             strncmp(scan, " COMMENT", 8) == 0 ||
+             strncmp(scan, " CHECK", 6) == 0))
+        {
+          break;
+        }
+
+        if (*scan == '(')
+        {
+          if (paren_depth == 0 && !already_wrapped)
+            has_function_call = TRUE;
+          paren_depth++;
+        }
+        else if (*scan == ')')
+        {
+          paren_depth--;
+          if (already_wrapped && paren_depth == 0)
+          {
+            scan++;  /* Include the closing paren */
+            break;
+          }
+          if (!already_wrapped && paren_depth == 0)
+            break;  /* End of function call */
+        }
+        scan++;
+      }
+
+      /* Extract the default value */
+      size_t value_len = scan - p;
+
+      /* If it's a function call and not already wrapped, wrap it */
+      if (has_function_call && !already_wrapped)
+      {
+        dynstr_append_checked(&fixed, "(");
+        dynstr_append_mem_checked(&fixed, p, value_len);
+        dynstr_append_checked(&fixed, ")");
+      }
+      else
+      {
+        dynstr_append_mem_checked(&fixed, p, value_len);
+      }
+
+      p += value_len;
+    }
+    else
+    {
+      /* Copy character as-is */
+      dynstr_append_mem_checked(&fixed, p, 1);
+      p++;
+    }
+  }
+
+  return fixed.str;
+}
+
+
 static void write_header(FILE *sql_file, const char *db_name)
 {
   if (opt_xml)
@@ -3450,11 +3575,15 @@ static uint get_table_structure(const char *table, const char *db, char *table_t
         dynstr_append_checked(&create_table_str,
           s3_engine_ptr + sizeof(s3_engine_token) - 1);
       }
+
+      /* Fix DEFAULT clauses to wrap function calls in parentheses */
+      char *fixed_create_table = fix_default_clauses(create_table_str.str);
+
       if (opt_compatible_mode & 3)
       {
         fprintf(sql_file,
                 is_log_table ? "CREATE TABLE IF NOT EXISTS %s;\n" : "%s;\n",
-                create_table_str.str);
+                fixed_create_table);
       }
       else
       {
@@ -3464,10 +3593,15 @@ static uint get_table_structure(const char *table, const char *db, char *table_t
                 "%s%s;\n"
                 "/*!40101 SET character_set_client = @saved_cs_client */;\n",
                 is_log_table ? "CREATE TABLE IF NOT EXISTS " : "",
-                create_table_str.str);
+                fixed_create_table);
       }
 
       check_io(sql_file);
+
+      /* Free the fixed create table string */
+      if (fixed_create_table != create_table_str.str)
+        my_free(fixed_create_table);
+
       if (create_table_str.str != row[1])
         dynstr_free(&create_table_str);
       mysql_free_result(result);
@@ -3690,7 +3824,16 @@ static uint get_table_structure(const char *table, const char *db, char *table_t
         if (row[SHOW_DEFAULT])
         {
           fputs(" DEFAULT ", sql_file);
+          /*
+            Expressions and function calls in DEFAULT clauses need to be
+            wrapped in parentheses. Detect this by checking if the value
+            contains function call syntax.
+          */
+          if (strchr(row[SHOW_DEFAULT], '('))
+            fputc('(', sql_file);
           unescape(sql_file, row[SHOW_DEFAULT], lengths[SHOW_DEFAULT]);
+          if (strchr(row[SHOW_DEFAULT], '('))
+            fputc(')', sql_file);
         }
         if (!row[SHOW_NULL][0])
           fputs(" NOT NULL", sql_file);
